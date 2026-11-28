@@ -1,9 +1,13 @@
 /**
  * 3dp - servizio locale e riga di comando.
  *
- *   3dp serve --port COM3 [--http 7333] [--data ./3dp-data]
+ *   3dp serve [--port COM3] [--http 7333] [--data <cartella>] [--open]
  *       tiene la porta seriale, esegue le stampe, espone le API su http://127.0.0.1:7333
  *       e serve la pagina di gestione. Nessun backend, Kafka o database esterno.
+ *       Senza --port cerca la scheda da solo; --open apre la pagina nel browser.
+ *
+ *   3dp flash [file.hex]     carica il firmware (quello incluso, se non si passa un file)
+ *   3dp ports | version
  *
  *   3dp serve --sim [--speed 12]
  *       come sopra, ma con la stampante simulata (firmware vero compilato per il PC):
@@ -22,6 +26,9 @@
 #endif
 #include "core/serial/LinuxBaud.hpp"
 #include "../../third_party/httplib.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "WebUi.hpp"
 #include "Slicer.hpp"
@@ -29,6 +36,9 @@
 #include "WirePort.hpp"
 #include "Settings.hpp"
 #include "Measure.hpp"
+#include "Ports.hpp"
+#include "Flasher.hpp"
+#include "BuildInfo.hpp"
 #include "core/DriverInterface.hpp"
 #include "core/printer/job/GCodeDownloader.hpp"
 #include "core/printer/job/PrintJobManager.hpp"
@@ -153,7 +163,7 @@ namespace {
     public:
         /// @param device porta seriale; vuota = stampante simulata alla velocita' `simSpeed`
         Service(const std::string &device, const std::string &dataDir, double simSpeed)
-                : dataDir_(dataDir), history_((std::filesystem::path(dataDir) / "history.sqlite").string()),
+                : device_(device), dataDir_(dataDir), history_((std::filesystem::path(dataDir) / "history.sqlite").string()),
                   settings_((std::filesystem::path(dataDir) / "config.ini").string()),
                   simulated_(device.empty()) {
             std::shared_ptr<core::SerialPort> raw;
@@ -187,7 +197,8 @@ namespace {
                 ready = port_->receiveLine().find("Sistema pronto") != std::string::npos;
             }
             if (!ready) {
-                error = "the firmware did not answer on the serial port";
+                error = "the firmware did not answer on " + device_ +
+                        ": a new board or one running another sketch needs the firmware, stop the service and run: 3dp flash";
                 return false;
             }
             if (simulated_) local::simReady();
@@ -214,7 +225,7 @@ namespace {
             const auto machine = driver_->motion()->readMachine();
             if (!machine.isSuccess()) {
                 error = "the firmware did not report its limits (" + machine.message +
-                        "): the board probably runs an older firmware, flash the current one";
+                        "): the board probably runs an older firmware, stop the service and run: 3dp flash";
                 return false;
             }
             local::Measure::Host host;
@@ -312,20 +323,31 @@ namespace {
             // non la rilegge, vale quella chiesta al firmware (M114) dal giro di lettura.
             const bool current = sent.valid && sent.epoch == driver_->positionEpoch();
 
-            std::ostringstream out;
-            const char *names[3] = {"x", "y", "z"};
+            bool known = false;
+            double at[3] = {0, 0, 0};
             if (current) {
-                out << "{\"ok\":true,\"exec\":{\"known\":true";
-                for (int a = 0; a < 3; ++a) {
-                    out << ",\"" << names[a] << "\":"
-                        << number(static_cast<double>(sent.steps[a] - wire.outstanding[a]) / sent.stepsPerMm[a]);
-                }
+                known = true;
+                for (int a = 0; a < 3; ++a) at[a] = static_cast<double>(sent.steps[a] - wire.outstanding[a]) / sent.stepsPerMm[a];
             } else {
                 std::lock_guard<std::mutex> lock(cacheMutex_);
-                out << "{\"ok\":true,\"exec\":{\"known\":" << (posKnown_ ? "true" : "false");
-                if (posKnown_) out << ",\"x\":" << number(posX_) << ",\"y\":" << number(posY_) << ",\"z\":" << number(posZ_);
+                known = posKnown_;
+                at[0] = posX_;
+                at[1] = posY_;
+                at[2] = posZ_;
             }
-            out << "},\"moving\":" << (moving ? "true" : "false")
+            // durante l'homing gli assi si muovono per conto del firmware, che ne riporta la posizione
+            bool homing = false;
+            for (int a = 0; a < 3; ++a) {
+                if (!wire.homingKnown[a] || limits.stepsPerMm[a] <= 0.0) continue;
+                at[a] = static_cast<double>(wire.homingSteps[a]) / limits.stepsPerMm[a];
+                homing = known = true;
+            }
+
+            std::ostringstream out;
+            out << "{\"ok\":true,\"exec\":{\"known\":" << (known ? "true" : "false");
+            if (known) out << ",\"x\":" << number(at[0]) << ",\"y\":" << number(at[1]) << ",\"z\":" << number(at[2]);
+            out << "},\"homing\":" << (homing ? "true" : "false")
+                << ",\"moving\":" << (moving || homing ? "true" : "false")
                 << ",\"speed\":" << number(moving ? wire.speed : 0.0, 2)
                 << ",\"acceleration\":" << number(moving ? wire.acceleration : 0.0, 0)
                 // inviati e non ancora eseguiti: quelli nella coda della scheda piu' quelli ancora in viaggio
@@ -508,6 +530,7 @@ namespace {
         }
 
     private:
+        std::string device_;
         std::string dataDir_;
         local::History history_;
         local::Settings settings_;
@@ -925,6 +948,7 @@ namespace {
             posX_ = position->x;
             posY_ = position->y;
             posZ_ = position->z;
+            wire_->clearHoming();
         }
 
         /// Aggiorna temperatura, posizione, guasti e chiude nello storico le stampe terminate.
@@ -1014,6 +1038,7 @@ namespace {
                     posX_ = x;
                     posY_ = y;
                     posZ_ = z;
+                    if (!printing && posKnown) wire_->clearHoming(); // letta adesso dal firmware
                     if (driver_->faultEpoch() != seenFault) {
                         seenFault = driver_->faultEpoch();
                         faultText_ = driver_->lastFaultReason();
@@ -1028,8 +1053,27 @@ namespace {
     };
 
     // ------------------------------------------------------------------ server HTTP
-    int serve(const std::string &device, int httpPort, const std::string &dataDir, double simSpeed) {
-        std::filesystem::create_directories(std::filesystem::path(dataDir) / "gcode");
+    /// Apre la pagina nel browser predefinito.
+    void openBrowser(int httpPort) {
+        const std::string url = "http://127.0.0.1:" + std::to_string(httpPort) + "/";
+#ifdef _WIN32
+        std::system(("start \"\" " + url).c_str());
+#else
+        std::system(("xdg-open " + url + " >/dev/null 2>&1 &").c_str());
+#endif
+    }
+
+    int serve(const std::string &device, int httpPort, const std::string &dataDirectory, double simSpeed, bool open) {
+        // Tutto quello che il servizio scrive (storico, G-code, log, checkpoint delle stampe) sta nella
+        // cartella dei dati, che diventa la cartella di lavoro: non importa da dove lo si lancia.
+        std::error_code ec;
+        const std::string dataDir = std::filesystem::absolute(dataDirectory).lexically_normal().string();
+        std::filesystem::create_directories(std::filesystem::path(dataDir) / "gcode", ec);
+        std::filesystem::current_path(dataDir, ec);
+        if (ec) {
+            std::cerr << "3dp: cannot use the data folder " << dataDir << ": " << ec.message() << std::endl;
+            return 1;
+        }
         Logger::init();
         Service service(device, dataDir, simSpeed);
         std::string error;
@@ -1074,9 +1118,15 @@ namespace {
         const auto slicer = local::locateSlicer();
         std::cout << "3dp: slicer " << (slicer.binaryFound ? slicer.binary : "NOT FOUND (models cannot be sliced)")
                   << (slicer.profileFound ? "" : ", machine profile NOT FOUND") << std::endl;
-        std::cout << "3dp: " << (device.empty() ? "SIMULATED printer" : "printer on " + device) << ", page and API on http://127.0.0.1:" << httpPort << std::endl;
+        std::cout << "3dp: " << (device.empty() ? "SIMULATED printer" : "printer on " + device) << ", data in " << dataDir
+                  << std::endl;
         // Solo localhost: l'API muove una macchina e non ha autenticazione
-        const bool ok = server.listen("127.0.0.1", httpPort);
+        bool ok = server.bind_to_port("127.0.0.1", httpPort);
+        if (ok) {
+            std::cout << "3dp: page and API on http://127.0.0.1:" << httpPort << " (Ctrl+C to stop)" << std::endl;
+            if (open) openBrowser(httpPort);
+            ok = server.listen_after_bind();
+        }
         service.stop();
         Logger::shutdown();
         if (!ok) {
@@ -1085,6 +1135,120 @@ namespace {
         }
         return 0;
     }
+
+    // ------------------------------------------------------------------ installazione
+    /**
+     * Cartella dei dati: ./3dp-data se esiste dove si lancia 3dp (chi lo usa dal repository), altrimenti
+     * quella dell'utente: %LOCALAPPDATA%\\3dp su Windows, $XDG_DATA_HOME/3dp o ~/.local/share/3dp su Linux.
+     */
+    std::filesystem::path defaultDataDir(bool simulated) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (fs::is_directory("3dp-data", ec)) return fs::absolute(simulated ? "3dp-data-sim" : "3dp-data");
+        fs::path base;
+#ifdef _WIN32
+        const char *local = std::getenv("LOCALAPPDATA");
+        if (local && *local) base = fs::path(local) / "3dp";
+#else
+        const char *xdg = std::getenv("XDG_DATA_HOME"), *home = std::getenv("HOME");
+        if (xdg && *xdg) base = fs::path(xdg) / "3dp";
+        else if (home && *home) base = fs::path(home) / ".local" / "share" / "3dp";
+#endif
+        if (base.empty()) return fs::absolute(simulated ? "3dp-data-sim" : "3dp-data");
+        return base / (simulated ? "sim" : "data");
+    }
+
+    /// Un servizio risponde gia' su questa porta HTTP?
+    bool serviceRunning(int httpPort) {
+        httplib::Client http("127.0.0.1", httpPort);
+        http.set_connection_timeout(1, 0);
+        http.set_read_timeout(2, 0);
+        return static_cast<bool>(http.Get("/api/status"));
+    }
+
+    std::string versionJson() {
+        return std::string("{\"ok\":true,\"version\":") + quote(local::build::VERSION) +
+               ",\"firmware\":" + quote(local::build::FIRMWARE_VERSION) +
+               ",\"firmwareIncluded\":" + (*local::build::FIRMWARE_HEX ? "true" : "false") +
+               ",\"simulator\":" + (local::simAvailable() ? "true" : "false") + "}";
+    }
+
+    /// 3dp flash [file.hex]: carica, verifica e controlla che il firmware nuovo si avvii.
+    int flashCommand(std::string device, int httpPort, const std::vector<std::string> &arguments) {
+        std::string text, source;
+        if (!arguments.empty()) {
+            std::ifstream in(arguments[0], std::ios::binary);
+            if (!in) {
+                std::cerr << "3dp flash: cannot read " << arguments[0] << std::endl;
+                return 2;
+            }
+            std::stringstream content;
+            content << in.rdbuf();
+            text = content.str();
+            source = arguments[0];
+        } else if (*local::build::FIRMWARE_HEX) {
+            text = local::build::FIRMWARE_HEX;
+            source = std::string("built-in firmware ") + local::build::FIRMWARE_VERSION;
+        } else {
+            std::cerr << "3dp flash: this build has no firmware inside; pass the .hex file "
+                         "(release packages include it, or build with tools/build_local.sh --firmware <file.hex>)" << std::endl;
+            return 2;
+        }
+        const auto image = local::flash::parseHex(text);
+        if (!image.error.empty()) {
+            std::cerr << "3dp flash: " << source << " is not a valid firmware: " << image.error << std::endl;
+            return 2;
+        }
+        if (serviceRunning(httpPort)) {
+            std::cerr << "3dp flash: the service is running and holds the serial port: stop it first (Ctrl+C), then flash"
+                      << std::endl;
+            return 1;
+        }
+        if (device.empty()) {
+            std::string why;
+            device = local::pickPort(why);
+            if (device.empty()) {
+                std::cerr << "3dp flash: " << why << std::endl;
+                return 2;
+            }
+        }
+        std::cerr << "3dp flash: " << source << " (" << image.bytes.size() << " bytes) -> " << device << std::endl;
+        int shown = -1;
+        const std::string error = local::flash::uploadToPort(device, image, [&](const char *phase, size_t done, size_t total) {
+            const int percent = total ? static_cast<int>(done * 100 / total) : 0;
+            if (percent == shown && std::string(phase) != "sync") return;
+            shown = percent;
+            std::cerr << "\r3dp flash: " << phase << " " << percent << "%   " << std::flush;
+        });
+        std::cerr << std::endl;
+        if (!error.empty()) {
+            std::cout << "{\"ok\":false,\"port\":" << quote(device) << ",\"message\":" << quote(error) << "}" << std::endl;
+            return 1;
+        }
+        // il firmware nuovo deve avviarsi e annunciarsi, alla velocita' di lavoro
+        bool ready = false;
+        {
+            local::NativeSerialPort port(device, core::DEFAULT_SERIAL_BAUD);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            while (port.isOpen() && !ready && std::chrono::steady_clock::now() < deadline) {
+                ready = port.receiveLine().find("Sistema pronto") != std::string::npos;
+            }
+        }
+        std::cout << "{\"ok\":" << (ready ? "true" : "false") << ",\"port\":" << quote(device)
+                  << ",\"bytes\":" << image.bytes.size() << ",\"firmware\":" << quote(source) << ",\"message\":"
+                  << quote(ready ? "firmware written, verified and running" :
+                           "firmware written and verified, but it did not announce itself: unplug and plug the board, then try 3dp serve")
+                  << "}" << std::endl;
+        return ready ? 0 : 1;
+    }
+
+#ifdef _WIN32
+    /// Lanciato con un doppio clic: la console e' stata creata solo per questo processo.
+    bool ownConsole() {
+        DWORD processes[2];
+        return GetConsoleProcessList(processes, 2) == 1;
+    }
+#endif
 
     // ------------------------------------------------------------------ client CLI
     int client(int httpPort, const std::string &name, const std::vector<std::string> &arguments) {
@@ -1128,8 +1292,7 @@ namespace {
         }
 
         if (!result) {
-            std::cerr << "3dp: service not reachable on port " << httpPort << " (start it with: 3dp serve --port <device>)"
-                      << std::endl;
+            std::cerr << "3dp: service not reachable on port " << httpPort << " (start it with: 3dp serve)" << std::endl;
             return 3;
         }
         std::cout << result->body << std::endl;
@@ -1139,13 +1302,17 @@ namespace {
     void usage() {
         std::cout <<
                   "3dp - local 3D printer service\n\n"
-                  "  3dp serve --port <device> [--http 7333] [--data ./3dp-data]\n"
+                  "  3dp serve [--port <device>] [--http 7333] [--data <folder>] [--open]\n"
+                  "                            without --port the board is found by itself; --open opens the page\n"
                   "  3dp serve --sim [--speed 12]   simulated printer (firmware built for the PC), no hardware\n"
+                  "  3dp flash [file.hex] [--port <device>]   write the firmware (the built-in one without a file)\n"
+                  "  3dp ports                 serial ports, and the one serve would choose\n"
+                  "  3dp version               driver and built-in firmware versions\n"
                   "  3dp status | history | diag\n"
                   "  3dp home [XYZ]            3dp jog x=10 y=-5 z=1 e=2 f=3000\n"
                   "  3dp temp <degrees>        3dp fan <percent>\n"
                   "  3dp advance <K>           linear advance in seconds, 0 = off (same as M900 K)\n"
-                  "  3dp config [key=value ...]  show or change the configuration (3dp-data/config.ini)\n"
+                  "  3dp config [key=value ...]  show or change the configuration (config.ini in the data folder)\n"
                   "  3dp test kind=shuttle|ladder|square|circle|stream|extrude [axis=x distance=50 feed=3000\n"
                   "                            feed2=4800 repeats=3 segment=0.1]   motion tests, run as jobs\n"
                   "  3dp endstops              endstop switches, read now\n"
@@ -1162,15 +1329,16 @@ namespace {
                   "  3dp slice <model.stl> [out=...] [layer=0.2 infill=20 temp=205 perimeters=2 speed=45\n"
                   "                                   supports=0 brim=0]   (PrusaSlicer, no printer needed)\n"
                   "  3dp pause | resume | cancel | clear | estop\n\n"
-                  "Client commands accept --http <port> and print the JSON answer of the service.\n";
+                  "Client commands accept --http <port> and print the JSON answer of the service.\n"
+                  "Data folder: " << defaultDataDir(false).string() << " (or ./3dp-data if it exists where 3dp starts)\n";
     }
 }
 
 int main(int argc, char **argv) {
     std::vector<std::string> arguments(argv + 1, argv + argc);
-    std::string device, dataDir = "3dp-data";
+    std::string device, dataDir;
     int httpPort = 7333;
-    bool simulated = false;
+    bool simulated = false, open = false;
     double simSpeed = 1.0;
 
     std::vector<std::string> rest;
@@ -1180,14 +1348,38 @@ int main(int argc, char **argv) {
         else if (a == "--http" && i + 1 < arguments.size()) httpPort = std::atoi(arguments[++i].c_str());
         else if (a == "--data" && i + 1 < arguments.size()) dataDir = arguments[++i];
         else if (a == "--sim") simulated = true;
+        else if (a == "--open") open = true;
         else if (a == "--speed" && i + 1 < arguments.size()) simSpeed = std::atof(arguments[++i].c_str());
         else rest.push_back(a);
     }
 
+#ifdef _WIN32
+    // Doppio clic su 3dp.exe (o sul collegamento senza argomenti): avvia il servizio e apre la pagina.
+    // La finestra resta aperta finche' non si legge un eventuale errore.
+    if (arguments.empty() && ownConsole()) {
+        std::string why;
+        device = local::pickPort(why);
+        int code = 2;
+        if (device.empty()) std::cerr << "3dp: " << why << std::endl;
+        else code = serve(device, httpPort, defaultDataDir(false).string(), 1.0, true);
+        std::cerr << "\nPress Enter to close." << std::endl;
+        std::cin.get();
+        return code;
+    }
+#endif
     if (rest.empty() || rest[0] == "help" || rest[0] == "--help") {
         usage();
         return rest.empty() ? 2 : 0;
     }
+    if (rest[0] == "version" || rest[0] == "--version") {
+        std::cout << versionJson() << std::endl;
+        return 0;
+    }
+    if (rest[0] == "ports") {
+        std::cout << local::portsJson(local::listPorts()) << std::endl;
+        return 0;
+    }
+    if (rest[0] == "flash") return flashCommand(device, httpPort, std::vector<std::string>(rest.begin() + 1, rest.end()));
     const std::vector<std::string> commandArguments(rest.begin() + 1, rest.end());
     if (rest[0] == "check") {
         // Non serve la stampante: legge il file e dice cosa ne farebbe il driver
@@ -1236,13 +1428,19 @@ int main(int argc, char **argv) {
                 return 2;
             }
             // dati separati da quelli della macchina vera
-            return serve("", httpPort, dataDir == "3dp-data" ? "3dp-data-sim" : dataDir, simSpeed > 0 ? simSpeed : 1.0);
+            return serve("", httpPort, dataDir.empty() ? defaultDataDir(true).string() : dataDir,
+                         simSpeed > 0 ? simSpeed : 1.0, open);
         }
         if (device.empty()) {
-            std::cerr << "3dp serve: missing --port <device> (e.g. COM3 or /dev/ttyUSB0), or --sim" << std::endl;
-            return 2;
+            std::string why;
+            device = local::pickPort(why);
+            if (device.empty()) {
+                std::cerr << "3dp serve: " << why << "\n(3dp ports lists them; 3dp serve --sim runs without a board)"
+                          << std::endl;
+                return 2;
+            }
         }
-        return serve(device, httpPort, dataDir, 1.0);
+        return serve(device, httpPort, dataDir.empty() ? defaultDataDir(false).string() : dataDir, 1.0, open);
     }
     return client(httpPort, rest[0], std::vector<std::string>(rest.begin() + 1, rest.end()));
 }

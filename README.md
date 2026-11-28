@@ -72,16 +72,22 @@ della macchina all'inizio di quella riga: posizione, E, velocita', modalita', te
 Un solo programma al posto di backend, frontend e Kafka, per usare la stampante dal computer
 a cui e' collegata. Il resto dell'infrastruttura resta disponibile: questa e' un'alternativa.
 
+**Installazione con una riga, Windows o Linux, senza compilare: [INSTALL.md](INSTALL.md).** I
+pacchetti contengono anche il firmware (`3dp flash`) e la stampante simulata.
+
+Dai sorgenti:
+
 ```
 tools/build_local.sh                       # servono solo g++ e SQLite (libsqlite3-dev / sqlite)
-build-local/3dp serve --port /dev/ttyUSB0  # su Windows: --port COM3
+build-local/3dp serve                      # trova la scheda da solo; oppure --port COM3 / /dev/ttyUSB0
 ```
 
-Su Linux, dall'installazione dei pacchetti all'avvio automatico: [LINUX.md](LINUX.md).
+Su Linux, dai pacchetti del sistema all'avvio automatico: [LINUX.md](LINUX.md).
 Un indirizzo con `#tests`, `#config` o `#history` apre direttamente quella scheda.
 
-- **Servizio**: tiene la porta seriale, esegue le stampe, salva lo storico in
-  `3dp-data/history.sqlite` e i G-code in `3dp-data/gcode/`.
+- **Servizio**: tiene la porta seriale, esegue le stampe, salva lo storico in `history.sqlite`
+  e i G-code in `gcode/` nella cartella dei dati: quella dell'utente (`%LOCALAPPDATA%\3dp\data`,
+  `~/.local/share/3dp/data`), oppure `3dp-data` se esiste dove si lancia `3dp`, oppure `--data`.
 - **Pagina di gestione**: `http://127.0.0.1:7333`, quattro schede.
   - *Controllo*: la stampante in 3D con hotend e ugello, il percorso e la durata prevista; sotto,
     i valori letti dalla macchina (posizione eseguita, velocita', coda del firmware, movimenti al
@@ -89,7 +95,7 @@ Un indirizzo con `#tests`, `#config` o `#history` apre direttamente quella sched
     movimento manuale.
   - *Test*: misure automatiche, stress test e prove di movimento (vedi "Misure automatiche e
     stress test" e "Test").
-  - *Configurazione*: i valori scelti dall'operatore, salvati in `3dp-data/config.ini`.
+  - *Configurazione*: i valori scelti dall'operatore, salvati in `config.ini` nella cartella dei dati.
   - *Storico*: i lavori fatti, con gli errori e gli avvisi capitati durante ciascuno.
 - **Modalita'**, indicata in alto: *Simulazione* (stampante simulata), *Pronta* (macchina vera
   ferma: comandi liberi e test), *In stampa* (macchina vera al lavoro: si osserva; restano
@@ -100,6 +106,9 @@ Un indirizzo con `#tests`, `#config` o `#history` apre direttamente quella sched
 
 | Comando | Effetto |
 |---------|---------|
+| `3dp serve [--port COM3] [--open]` | il servizio; senza `--port` trova la scheda, `--open` apre la pagina |
+| `3dp flash [file.hex]` | carica e verifica il firmware (quello incluso nei pacchetti, se non si passa un file), vedi [INSTALL.md](INSTALL.md) |
+| `3dp ports` / `version` | porte seriali e quale verrebbe scelta; versioni di driver e firmware incluso |
 | `3dp status` / `history` / `diag` | stato, storico, diagnostica del firmware (`S11`) |
 | `3dp home [XYZ]` | homing |
 | `3dp jog x=10 y=-5 z=1 e=2 f=3000` | movimento relativo in mm |
@@ -141,6 +150,9 @@ movimento inviato meno i movimenti inviati e non ancora completati (`src/local/W
 `GET /api/live`). La precisione e' di un movimento: dentro un movimento la pagina interpola.
 Velocita' = quella nominale del movimento in esecuzione, non una misura.
 
+Durante l'homing i movimenti li decide il firmware, che ogni 250 ms riporta la posizione dell'asse
+(`HOM X AT <step>`): la pagina mostra il carrello che si muove, con la posizione letta dalla scheda.
+
 La stessa "spia" sulla seriale tiene la traccia degli ultimi scambi: per ogni frame binario i
 byte e la traduzione (`MOVE #12 X160 Y-8 E5 V60 A1000 S..J..`), per ogni risposta il testo o
 `ACK #12, 3 da completare`.
@@ -172,7 +184,7 @@ Due leve, nella scheda Controllo e in Configurazione, modificabili anche a lavor
 
 ### Configurazione
 
-`3dp-data/config.ini`, righe `chiave=valore`; si modifica dalla pagina o con
+`config.ini` nella cartella dei dati, righe `chiave=valore`; si modifica dalla pagina o con
 `3dp config chiave=valore ...` (`3dp config` da solo la mostra). Il driver la legge all'avvio e a
 ogni modifica. Contiene le scelte dell'operatore: velocita', accelerazioni richieste, linear
 advance, tetti piu' bassi di quelli del firmware per velocita'/accelerazione/giunzione, volume
@@ -283,7 +295,8 @@ Al posto della scheda c'e' il firmware vero, compilato per il PC con la scheda f
 (`test/native` nel repo del firmware): stesso protocollo, stesso generatore di step, finecorsa
 e ugello come modelli. Serve a provare pagina, file e tempi senza hardware. `--speed` e' quante
 volte piu' in fretta del reale scorre il tempo della macchina (si cambia anche dalla pagina).
-I dati vanno in `3dp-data-sim/`, separati da quelli della macchina vera. Non dice nulla su
+I dati vanno in `sim/` accanto a quelli della macchina vera (`3dp-data-sim/` lanciando dal
+repository), separati. Non dice nulla su
 meccanica, motori e termica reali.
 
 ### Slicer

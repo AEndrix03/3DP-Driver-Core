@@ -26,6 +26,7 @@
 #include "translator/GCodeSupport.hpp"
 #include "translator/GCodePreview.hpp"
 #include "../../src/local/MeasureMath.hpp"
+#include "../../src/local/Flasher.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1998,6 +1999,24 @@ static void testHomingMeasuresLostSteps() {
     CHECK_MSG(homing.offset[0].value_or(99) == 0, "offset " + std::to_string(homing.offset[0].value_or(99)));
     CHECK(!homing.done[1] && !homing.offset[1].has_value()); // Y non e' stato chiesto
 
+    // durante l'homing il firmware riporta dove si trova l'asse ("HOM X AT <step>"): l'host lo mostra
+    away(60.0);
+    sim::setTimeScale(1.0); // tempo reale: 60 mm all'homing danno parecchi rapporti da 250 ms
+    const auto watched = driver->system()->homeAxes("X");
+    sim::setTimeScale(8.0);
+    std::vector<long> reports;
+    for (const auto &line: watched.body) {
+        if (line.rfind("HOM X AT ", 0) == 0) reports.push_back(std::strtol(line.c_str() + 9, nullptr, 10));
+    }
+    CHECK_MSG(reports.size() >= 3, "reports " + std::to_string(reports.size()));
+    // verso il finecorsa (zero) e poi, forse, il rimbalzo di 100 step
+    const size_t low = std::min_element(reports.begin(), reports.end()) - reports.begin();
+    bool shape = true;
+    for (size_t i = 1; i < reports.size(); ++i) shape = shape && (i <= low ? reports[i] <= reports[i - 1] : reports[i] >= reports[i - 1]);
+    CHECK_MSG(shape, "positions during homing must move towards the endstop, then bounce");
+    CHECK(!reports.empty() && reports.front() <= 60 * 80 && reports[low] >= -60 && reports.back() <= 100);
+    CHECK(local::measure::parseHoming(watched.body).offset[0].value_or(99) == 0); // le righe AT non disturbano
+
     // finecorsa 7 step piu' in alto = carrello rimasto indietro di 7 step: il contatto arriva in anticipo
     away(30.0);
     sim::setEndstop(0, -800 + 7);
@@ -2019,6 +2038,156 @@ static void testHomingMeasuresLostSteps() {
     CHECK(homing.done[0] && homing.done[1] && homing.done[2]);
     CHECK(!homing.offset[0].has_value() && !homing.offset[1].has_value() && !homing.offset[2].has_value());
     CHECK(sim::steps().x == -700 && sim::steps().y == -700);
+}
+
+// ---------------------------------------------------------------------------- caricamento del firmware
+/// Optiboot finto: STK500v1 come quello delle schede Uno, con una flash da 32 KB in memoria.
+class FakeOptiboot : public local::flash::Link {
+public:
+    std::vector<uint8_t> flash = std::vector<uint8_t>(32768, 0xFF);
+    bool present = true;            ///< false: la scheda non ha il bootloader (o la porta e' sbagliata)
+    long badCell = -1;              ///< indirizzo di una cella che si scrive male
+    uint8_t signature[3] = {0x1E, 0x95, 0x0F};
+    int resets = 0, pagesWritten = 0;
+
+    bool write(const uint8_t *data, size_t size) override {
+        if (!present) return true;
+        in_.insert(in_.end(), data, data + size);
+        process();
+        return true;
+    }
+
+    int read(uint8_t *buffer, int size) override {
+        if (out_.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return 0;
+        }
+        int n = 0;
+        while (n < size && !out_.empty()) {
+            buffer[n++] = out_.front();
+            out_.pop_front();
+        }
+        return n;
+    }
+
+    void reset() override {
+        ++resets;
+        in_.clear();
+        out_.clear();
+        address_ = 0;
+    }
+
+private:
+    std::deque<uint8_t> in_, out_;
+    size_t address_ = 0;
+
+    void process() {
+        while (!in_.empty()) {
+            const uint8_t command = in_.front();
+            size_t need;
+            switch (command) {
+                case 0x30: case 0x50: case 0x51: case 0x75: need = 2; break;
+                case 0x55: need = 4; break;
+                case 0x74: need = 5; break;
+                case 0x64:
+                    if (in_.size() < 4) return;
+                    need = 4 + ((static_cast<size_t>(in_[1]) << 8) | in_[2]) + 1;
+                    break;
+                default: in_.pop_front(); continue; // rumore: Optiboot lo ignora
+            }
+            if (in_.size() < need) return;
+            const std::vector<uint8_t> c(in_.begin(), in_.begin() + static_cast<long>(need));
+            in_.erase(in_.begin(), in_.begin() + static_cast<long>(need));
+            if (c.back() != 0x20) {
+                out_.push_back(0x15); // NOSYNC
+                continue;
+            }
+            out_.push_back(0x14);
+            if (command == 0x75) {
+                for (const uint8_t b: signature) out_.push_back(b);
+            } else if (command == 0x55) {
+                address_ = ((static_cast<size_t>(c[2]) << 8) | c[1]) * 2;
+            } else if (command == 0x64) {
+                const size_t n = (static_cast<size_t>(c[1]) << 8) | c[2];
+                for (size_t i = 0; i < n; ++i) {
+                    flash[address_ + i] = static_cast<uint8_t>(c[4 + i] ^ (static_cast<long>(address_ + i) == badCell ? 0x01 : 0x00));
+                }
+                ++pagesWritten;
+            } else if (command == 0x74) {
+                const size_t n = (static_cast<size_t>(c[1]) << 8) | c[2];
+                for (size_t i = 0; i < n; ++i) out_.push_back(flash[address_ + i]);
+            }
+            out_.push_back(0x10);
+        }
+    }
+};
+
+/// Intel HEX di `bytes` dall'indirizzo `base`, record da 16 byte, come arduino-cli.
+static std::string makeHex(const std::vector<uint8_t> &bytes, size_t base = 0, bool end = true) {
+    std::string text;
+    char line[80];
+    for (size_t at = 0; at < bytes.size(); at += 16) {
+        const size_t n = std::min<size_t>(16, bytes.size() - at), address = base + at;
+        uint8_t sum = static_cast<uint8_t>(n + (address >> 8) + (address & 0xFF));
+        int length = std::snprintf(line, sizeof(line), ":%02X%04X00", static_cast<unsigned>(n), static_cast<unsigned>(address & 0xFFFF));
+        for (size_t i = 0; i < n; ++i) {
+            length += std::snprintf(line + length, sizeof(line) - static_cast<size_t>(length), "%02X", bytes[at + i]);
+            sum = static_cast<uint8_t>(sum + bytes[at + i]);
+        }
+        std::snprintf(line + length, sizeof(line) - static_cast<size_t>(length), "%02X\r\n", static_cast<uint8_t>(-sum) & 0xFF);
+        text += line;
+    }
+    if (end) text += ":00000001FF\r\n";
+    return text;
+}
+
+static void testFirmwareUpload() {
+    // "3dp flash" scrive il firmware con il bootloader della scheda, pagina per pagina, e rilegge tutto
+    std::vector<uint8_t> program(1000);
+    for (size_t i = 0; i < program.size(); ++i) program[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+
+    auto image = local::flash::parseHex(makeHex(program));
+    CHECK_MSG(image.error.empty(), image.error);
+    CHECK(image.bytes == program);
+
+    // file rovinati: ogni record ha il suo checksum, la fine del file deve esserci
+    std::string broken = makeHex(program);
+    broken[20] = broken[20] == '0' ? '1' : '0';
+    CHECK(local::flash::parseHex(broken).error.find("checksum") != std::string::npos);
+    CHECK(local::flash::parseHex(makeHex(program, 0, false)).error.find("end record") != std::string::npos);
+    CHECK(local::flash::parseHex(makeHex(program, 32000)).error.find("bootloader") != std::string::npos);
+    CHECK(!local::flash::parseHex("hello\n").error.empty());
+
+    FakeOptiboot board;
+    std::vector<std::string> phases;
+    std::string error = local::flash::upload(board, image, [&](const char *phase, size_t, size_t) {
+        if (phases.empty() || phases.back() != phase) phases.emplace_back(phase);
+    });
+    CHECK_MSG(error.empty(), error);
+    CHECK(std::equal(program.begin(), program.end(), board.flash.begin()));
+    CHECK(board.flash[1000] == 0xFF && board.flash[1023] == 0xFF); // l'ultima pagina completata con 0xFF
+    CHECK_MSG(board.pagesWritten == 8, "pages " + std::to_string(board.pagesWritten));
+    CHECK((phases == std::vector<std::string>{"sync", "write", "verify"}));
+
+    // una cella che si scrive male: la rilettura lo scopre e dice dove
+    FakeOptiboot faulty;
+    faulty.badCell = 300;
+    error = local::flash::upload(faulty, image);
+    CHECK_MSG(error.find("verification failed at byte 300") != std::string::npos, error);
+
+    // nessun bootloader che risponde: tre riavvii, poi un messaggio che dice cosa controllare
+    FakeOptiboot silent;
+    silent.present = false;
+    error = local::flash::upload(silent, image);
+    CHECK_MSG(error.find("bootloader did not answer") != std::string::npos, error);
+    CHECK(silent.resets == 3);
+
+    // un altro microcontrollore (ATmega32U4): rifiutato prima di scrivere
+    FakeOptiboot other;
+    other.signature[2] = 0x87;
+    error = local::flash::upload(other, image);
+    CHECK_MSG(error.find("unexpected chip signature") != std::string::npos, error);
+    CHECK(other.pagesWritten == 0);
 }
 
 static void testMeasureMath() {
@@ -2139,6 +2308,7 @@ int main(int argc, char **argv) {
             {"cancel job",                         testCancelJob},
             {"homing measures lost steps",         testHomingMeasuresLostSteps},
             {"measurement maths",                  testMeasureMath},
+            {"firmware upload",                    testFirmwareUpload},
             {"state readable while moving",        testReadableWhileMoving},
     };
 

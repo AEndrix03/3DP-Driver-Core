@@ -14,7 +14,8 @@ namespace local {
  */
     class NativeSerialPort : public core::SerialPort {
     public:
-        NativeSerialPort(const std::string &device, unsigned baud);
+        /// @param stopBits 2 per il firmware (8N2), 1 per il bootloader (8N1)
+        NativeSerialPort(const std::string &device, unsigned baud, unsigned stopBits = 2);
 
         ~NativeSerialPort() override;
 
@@ -28,6 +29,12 @@ namespace local {
         bool isOpen() const override;
 
         const std::string &lastError() const { return error_; }
+
+        /// Byte grezzi disponibili (attesa massima ~50 ms): quanti letti, -1 su errore. Per il bootloader.
+        int readBytes(char *buffer, int size) { return readSome(buffer, size); }
+
+        /// Riavvia la scheda: DTR (e RTS) bassi per un attimo, come fa avrdude. Svuota la ricezione.
+        void pulseReset();
 
     private:
         void writeAll(const char *data, size_t size);

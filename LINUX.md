@@ -4,6 +4,10 @@ Tutto quello che serve per compilare il servizio locale, collegare la scheda e s
 macchina Linux (PC, mini PC, Raspberry Pi). I comandi sono per Debian/Ubuntu/Raspberry Pi OS; su
 altre distribuzioni cambiano solo i nomi dei pacchetti.
 
+**Per installare e basta** (x86_64 o ARM 64 bit, glibc 2.35+) c'e' il pacchetto pronto, con una
+riga: [INSTALL.md](INSTALL.md). Fa da solo i passi 4 (permessi, regola udev) e 8 (con `--service`).
+Questa guida serve per compilare dai sorgenti e per capire cosa succede.
+
 ## Cosa e' verificato e cosa no
 
 | | Stato |
@@ -14,7 +18,8 @@ altre distribuzioni cambiano solo i nomi dei pacchetti.
 | Sorgenti del driver completo (Kafka, Boost.Asio): controllo di sintassi | verificato dalla CI; mai collegato ed eseguito |
 | Seriale a 250000 baud contro una scheda vera | **mai provata su Linux** (vedi "Se la scheda non risponde") |
 | Ricerca e lancio di PrusaSlicer | **mai provati su Linux** |
-| Architettura ARM (Raspberry Pi) | **mai provata**: il codice non ha nulla di specifico per x86, ma nessuno l'ha compilato li' |
+| Architettura ARM 64 bit | compilata e provata con la stampante simulata dalla CI (`release.yml`); **mai eseguita su un Raspberry Pi** |
+| `install.sh` dal pacchetto | provato dalla CI su Ubuntu pulito (x86_64 e ARM 64 bit) |
 
 ## 1. Pacchetti
 
@@ -99,10 +104,11 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 ## 5. Avvio
 
 ```bash
-build-local/3dp serve --port /dev/3dp      # oppure /dev/ttyUSB0
+build-local/3dp serve                      # trova /dev/3dp, o l'unica scheda; altrimenti --port /dev/ttyUSB0
 ```
 
-Deve stampare `3dp: printer on /dev/3dp, page and API on http://127.0.0.1:7333`. All'avvio il
+Deve stampare `3dp: printer on /dev/3dp` e `page and API on http://127.0.0.1:7333`. `3dp ports`
+dice quali porte vede e quale sceglie. All'avvio il
 servizio legge dalla scheda limiti, coda e corsa: se non li riceve si ferma e dice perche'.
 
 Controlli, da un altro terminale:
@@ -113,8 +119,9 @@ build-local/3dp config            # in fondo, "firmware": queueBlocks 15, receiv
 build-local/3dp diag              # diagnostica della scheda
 ```
 
-I dati (storico, configurazione, G-code) stanno in `3dp-data/` nella cartella da cui si lancia il
-servizio; `--data <cartella>` la sposta, `--http <porta>` cambia la porta.
+I dati (storico, configurazione, G-code, log) stanno in `~/.local/share/3dp/data`, o in `3dp-data/`
+se esiste nella cartella da cui si lancia il servizio; `--data <cartella>` la sposta, `--http <porta>`
+cambia la porta.
 
 ### Se la scheda non risponde
 
@@ -176,8 +183,7 @@ cat > ~/.config/systemd/user/3dp.service <<EOF
 Description=3dp, servizio locale della stampante
 
 [Service]
-WorkingDirectory=$HOME/3dp/3DP-Driver-Core
-ExecStart=$HOME/3dp/3DP-Driver-Core/build-local/3dp serve --port /dev/3dp
+ExecStart=$HOME/3dp/3DP-Driver-Core/build-local/3dp serve
 Restart=on-failure
 RestartSec=5
 
@@ -194,6 +200,15 @@ Attenzione: aprire la porta seriale riavvia la scheda. Un riavvio del servizio a
 interrompe (la stampa si puo' poi riprendere: vedi "Ripresa di una stampa interrotta" nel README).
 
 ## 9. Caricare il firmware da Linux
+
+Con un `3dp` che include il firmware (i pacchetti delle release, o compilato con
+`tools/build_local.sh --firmware <file.hex>`) basta, a servizio fermo:
+
+```bash
+3dp flash                         # scrive, rilegge per verificare, attende l'avvio del firmware
+```
+
+Con arduino-cli, dai sorgenti del firmware:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=~/.local/bin sh

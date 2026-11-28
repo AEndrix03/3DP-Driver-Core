@@ -1136,7 +1136,7 @@ async function pollLive() {
   else if (status && status.position.known) { head.tx = status.position.x; head.ty = status.position.y; head.tz = status.position.z; head.known = true; }
   if (live && pv && status && head.known) cursorTarget = locate(head.tx, head.ty, head.tz, d.travelled, indexAtCommand(status.job.linesDone));
   $('tPos').textContent = head.known ? 'X' + head.tx.toFixed(1) + ' Y' + head.ty.toFixed(1) + ' Z' + head.tz.toFixed(2) : '-';
-  $('tSpeed').innerHTML = d.moving ? d.speed.toFixed(1) + ' <small>mm/s</small>' : 'ferma';
+  $('tSpeed').innerHTML = d.homing ? 'homing <small>(posizione dalla scheda)</small>' : d.moving ? d.speed.toFixed(1) + ' <small>mm/s</small>' : 'ferma';
   $('tQueue').innerHTML = d.queued + ' <small>/ ' + d.queueSize + '</small>';
   $('tQueueBar').style.width = Math.min(100, d.queued / d.queueSize * 100) + '%';
   // --- collegamento: quanto passa in un secondo ---

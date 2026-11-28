@@ -1,0 +1,210 @@
+name: release
+
+# Pacchetti pronti da installare: "3dp" (servizio locale, senza Kafka) per Windows e Linux, con dentro
+# il firmware per la scheda ("3dp flash") e la stampante simulata ("3dp serve --sim").
+# Ogni push su develop o su un ramo feat/** li produce come artifact; un tag v* li pubblica in una release,
+# con install.sh e install.ps1 accanto (vedi INSTALL.md).
+
+on:
+  push:
+    branches: [develop, 'feat/**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FIRMWARE_REPO: https://github.com/AEndrix03/3D-Printer-Firmware.git
+
+jobs:
+  firmware:
+    # Il firmware per Arduino Uno: stesso tag o ramo del driver se esiste nel repo del firmware, altrimenti develop
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+      label: ${{ steps.build.outputs.label }}
+    steps:
+      - name: Pick the firmware ref
+        id: ref
+        run: |
+          ref="${GITHUB_REF_NAME}"
+          if git ls-remote --exit-code "$FIRMWARE_REPO" "refs/tags/$ref" "refs/heads/$ref" >/dev/null 2>&1; then
+            echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=develop" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: AEndrix03/3D-Printer-Firmware
+          ref: ${{ steps.ref.outputs.ref }}
+          fetch-depth: 0
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install AVR core
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+      - name: Build within the flash and RAM budget
+        id: build
+        run: |
+          bash tools/check_budget.sh
+          mkdir -p out
+          cp build/budget/3D-Printer-Firmware.ino.hex out/3dp-firmware-uno.hex
+          label="$(git describe --tags --always)"
+          echo "$label" > out/firmware-version.txt
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out/
+
+  linux:
+    needs: firmware
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04      # glibc 2.35: gira su Ubuntu 22.04+, Debian 12+, Raspberry Pi OS 12+
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: 3DP-Driver-Core
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: AEndrix03/3D-Printer-Firmware
+          ref: ${{ needs.firmware.outputs.ref }}
+          path: 3D-Printer-Firmware
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: firmware
+      - name: Build
+        working-directory: 3DP-Driver-Core
+        run: |
+          sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+          export THREEDP_VERSION="$(bash tools/package_version.sh)"
+          export FIRMWARE_VERSION_LABEL="${{ needs.firmware.outputs.label }}"
+          bash tools/build_local.sh --sim --static --firmware ../firmware/3dp-firmware-uno.hex
+      - name: Check the executable
+        working-directory: 3DP-Driver-Core
+        run: |
+          ./build-local/3dp version | tee version.json
+          grep -q '"firmwareIncluded":true' version.json
+          grep -q '"simulator":true' version.json
+          # solo la glibc e il caricatore: niente libstdc++ o SQLite da installare
+          ldd build-local/3dp
+          if ldd build-local/3dp | grep -E 'libstdc\+\+|libsqlite'; then exit 1; fi
+          HOME="$PWD/home" ./build-local/3dp serve --sim --speed 4 --http 7445 &
+          for i in $(seq 1 20); do ./build-local/3dp status --http 7445 > status.json && break; sleep 1; done
+          grep -q '"connected":true' status.json
+          test -f home/.local/share/3dp/sim/history.sqlite
+          kill %1
+      - name: Package
+        working-directory: 3DP-Driver-Core
+        run: bash tools/package.sh linux-${{ matrix.arch }} build-local/3dp ../firmware/3dp-firmware-uno.hex
+      - name: Install from the package
+        run: |
+          mkdir try && tar -xzf 3DP-Driver-Core/dist/3dp-linux-${{ matrix.arch }}.tar.gz -C try
+          ./try/3dp/install.sh --yes
+          "$HOME/.local/bin/3dp" version
+          test -f "$HOME/.local/lib/3dp/config/slicer/3dp-prusaslicer.ini"
+          test -f "$HOME/.local/lib/3dp/firmware/3dp-firmware-uno.hex"
+          grep -q 'SYMLINK+="3dp"' /etc/udev/rules.d/99-3dp.rules
+          id -nG "$USER" | grep -qw dialout || getent group dialout | grep -qw "$USER"
+          # una seconda volta sopra la prima: aggiorna
+          ./try/3dp/install.sh --yes
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 3dp-linux-${{ matrix.arch }}
+          path: 3DP-Driver-Core/dist/3dp-linux-${{ matrix.arch }}.tar.gz
+
+  windows:
+    needs: firmware
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-sqlite3 git zip
+      - uses: actions/checkout@v4
+        with:
+          path: 3DP-Driver-Core
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: AEndrix03/3D-Printer-Firmware
+          ref: ${{ needs.firmware.outputs.ref }}
+          path: 3D-Printer-Firmware
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: firmware
+      - name: Build
+        working-directory: 3DP-Driver-Core
+        run: |
+          git config --global --add safe.directory '*'
+          export THREEDP_VERSION="$(bash tools/package_version.sh)"
+          export FIRMWARE_VERSION_LABEL="${{ needs.firmware.outputs.label }}"
+          bash tools/build_local.sh --sim --firmware ../firmware/3dp-firmware-uno.hex
+      - name: Check the executable
+        working-directory: 3DP-Driver-Core
+        run: |
+          ./build-local/3dp.exe version | tee version.json
+          grep -q '"firmwareIncluded":true' version.json
+          # nessuna DLL di MSYS2: deve partire su un Windows qualunque
+          if ldd build-local/3dp.exe | grep -i -E 'msys|mingw'; then exit 1; fi
+          ./build-local/3dp.exe ports
+      - name: Package
+        working-directory: 3DP-Driver-Core
+        run: bash tools/package.sh windows-x64 build-local/3dp.exe ../firmware/3dp-firmware-uno.hex
+      - name: Install from the package (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive 3DP-Driver-Core/dist/3dp-windows-x64.zip -DestinationPath try
+          ./try/3dp/install.ps1 -Startup
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs/3dp/bin/3dp.exe'
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { throw 'installed 3dp does not start' }
+          if (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'Programs/3dp/config/slicer/3dp-prusaslicer.ini'))) { throw 'slicer profile missing' }
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Programs')) '3DP/3DP.lnk'))) { throw 'Start menu shortcut missing' }
+          if (-not (Test-Path (Join-Path ([Environment]::GetFolderPath('Startup')) '3DP.lnk'))) { throw 'Startup shortcut missing' }
+          $bin = (Get-Item (Split-Path $exe)).FullName
+          if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -notcontains $bin) { throw 'PATH not updated' }
+          ./try/3dp/install.ps1 -Uninstall
+          if (Test-Path $exe) { throw 'uninstall left the program' }
+          if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains $bin) { throw 'uninstall left PATH' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 3dp-windows-x64
+          path: 3DP-Driver-Core/dist/3dp-windows-x64.zip
+
+  publish:
+    # Solo per i tag: release con i pacchetti, gli script di installazione e il firmware da solo
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [firmware, linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp tools/install.sh tools/install.ps1 artifacts/
+          (cd artifacts && sha256sum 3dp-*.tar.gz 3dp-*.zip 3dp-firmware-uno.hex install.sh install.ps1 > SHA256SUMS)
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" $prerelease --title "3dp $GITHUB_REF_NAME" --generate-notes \
+            artifacts/3dp-linux-x64.tar.gz artifacts/3dp-linux-arm64.tar.gz artifacts/3dp-windows-x64.zip \
+            artifacts/3dp-firmware-uno.hex artifacts/install.sh artifacts/install.ps1 artifacts/SHA256SUMS

@@ -47,6 +47,10 @@ namespace local {
             double travelled = 0.0;  ///< mm percorsi da X, Y, Z da quando la porta e' aperta (eseguiti, non inviati)
             uint64_t resent = 0;     ///< frame ritrasmessi
             uint64_t errors = 0;     ///< risposte di errore o rifiuto
+            /// Homing: ultima posizione riportata dal firmware ("HOM X AT <step>") per asse, finche' il driver
+            /// non rilegge la posizione (clearHoming) o non manda un movimento.
+            bool homingKnown[3] = {false, false, false};
+            long long homingSteps[3] = {0, 0, 0};
         };
 
         Live live();
@@ -56,6 +60,9 @@ namespace local {
 
         /// Secondi trascorsi sull'orologio della macchina (scorre piu' in fretta con la stampante simulata accelerata).
         double machineSeconds();
+
+        /// Dimentica le posizioni dell'homing: il driver ha di nuovo la posizione vera.
+        void clearHoming();
 
         /// Righe di errore o rifiuto arrivate dalla scheda dall'ultima chiamata (le toglie dall'elenco).
         std::vector<std::string> takeErrors();

@@ -296,6 +296,8 @@ namespace local {
                     pending.duration = Profile(pending.length, pending.entry, 0.0, pending.speed,
                                                pending.acceleration).duration();
                     pending_.push_back(pending);
+                    // un movimento parte dalla posizione che il driver ha riletto: l'homing e' alle spalle
+                    for (bool &known: counters_.homingKnown) known = false;
                     if (pending_.size() > 64) { // mai tanti in volo: difesa da risposte perse
                         if (pending_.front().cartesian) travelledDone_ += pending_.front().length;
                         pending_.pop_front();
@@ -347,8 +349,23 @@ namespace local {
             ++counters_.errors;
             if (errorLines_.size() < 200) errorLines_.push_back(line);
         }
+        // "HOM X AT -1234 *5F": dove si trova l'asse durante l'homing (lo decide il firmware, il driver non lo vede)
+        if (line.rfind("HOM ", 0) == 0 && line.size() > 9 && line[4] >= 'X' && line[4] <= 'Z' &&
+            line.compare(5, 4, " AT ") == 0) {
+            char *end = nullptr;
+            const long long steps = std::strtoll(line.c_str() + 9, &end, 10);
+            if (end != line.c_str() + 9) {
+                counters_.homingKnown[line[4] - 'X'] = true;
+                counters_.homingSteps[line[4] - 'X'] = steps;
+            }
+        }
         record('R', "text", replyName(line), "", line);
         return line;
+    }
+
+    void WirePort::clearHoming() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (bool &known: counters_.homingKnown) known = false;
     }
 
     std::vector<std::string> WirePort::takeErrors() {

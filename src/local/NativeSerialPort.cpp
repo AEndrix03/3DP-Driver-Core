@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
@@ -16,7 +17,7 @@ namespace local {
 
 #ifdef _WIN32
 
-    NativeSerialPort::NativeSerialPort(const std::string &device, unsigned baud) {
+    NativeSerialPort::NativeSerialPort(const std::string &device, unsigned baud, unsigned stopBits) {
         const std::string path = "\\\\.\\" + device;
         HANDLE h = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
@@ -36,7 +37,7 @@ namespace local {
         dcb.BaudRate = baud;
         dcb.ByteSize = 8;
         dcb.Parity = NOPARITY;
-        dcb.StopBits = TWOSTOPBITS; // 8N2, come il firmware
+        dcb.StopBits = stopBits == 1 ? ONESTOPBIT : TWOSTOPBITS; // 8N2 il firmware, 8N1 il bootloader
         dcb.fBinary = TRUE;
         dcb.fParity = FALSE;
         dcb.fOutxCtsFlow = FALSE;
@@ -73,6 +74,18 @@ namespace local {
         handle_ = nullptr;
     }
 
+    void NativeSerialPort::pulseReset() {
+        if (!handle_) return;
+        const HANDLE h = static_cast<HANDLE>(handle_);
+        EscapeCommFunction(h, CLRDTR);
+        EscapeCommFunction(h, CLRRTS);
+        Sleep(50);
+        EscapeCommFunction(h, SETDTR);
+        EscapeCommFunction(h, SETRTS);
+        PurgeComm(h, PURGE_RXCLEAR);
+        pending_.clear();
+    }
+
     bool NativeSerialPort::isOpen() const { return handle_ != nullptr; }
 
     void NativeSerialPort::writeAll(const char *data, size_t size) {
@@ -99,7 +112,7 @@ namespace local {
 
 #else
 
-    NativeSerialPort::NativeSerialPort(const std::string &device, unsigned baud) {
+    NativeSerialPort::NativeSerialPort(const std::string &device, unsigned baud, unsigned stopBits) {
         fd_ = ::open(device.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
         if (fd_ < 0) {
             error_ = "cannot open " + device + ": " + std::strerror(errno);
@@ -115,8 +128,9 @@ namespace local {
         cfmakeraw(&tty);
         cfsetispeed(&tty, B115200); // provvisorio: il baud vero viene impostato sotto
         cfsetospeed(&tty, B115200);
-        tty.c_cflag |= (CLOCAL | CREAD | HUPCL | CSTOPB); // HUPCL: DTR basso alla chiusura; CSTOPB: 2 bit di stop
-        tty.c_cflag &= ~(CRTSCTS | PARENB);
+        tty.c_cflag |= (CLOCAL | CREAD | HUPCL); // HUPCL: DTR basso alla chiusura
+        tty.c_cflag &= ~(CRTSCTS | PARENB | CSTOPB);
+        if (stopBits != 1) tty.c_cflag |= CSTOPB; // 2 bit di stop (firmware); 1 per il bootloader
         tty.c_cc[VMIN] = 0;
         tty.c_cc[VTIME] = 0;
         if (tcsetattr(fd_, TCSANOW, &tty) != 0) {
@@ -136,6 +150,16 @@ namespace local {
     void NativeSerialPort::closePort() {
         if (fd_ >= 0) ::close(fd_);
         fd_ = -1;
+    }
+
+    void NativeSerialPort::pulseReset() {
+        if (fd_ < 0) return;
+        int lines = TIOCM_DTR | TIOCM_RTS;
+        ioctl(fd_, TIOCMBIC, &lines);
+        usleep(50 * 1000);
+        ioctl(fd_, TIOCMBIS, &lines);
+        tcflush(fd_, TCIFLUSH);
+        pending_.clear();
     }
 
     bool NativeSerialPort::isOpen() const { return fd_ >= 0; }
