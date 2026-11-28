@@ -133,8 +133,8 @@ jobs:
     steps:
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-sqlite3 git zip
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sqlite3 git zip
       - uses: actions/checkout@v4
         with:
           path: 3DP-Driver-Core
@@ -161,7 +161,7 @@ jobs:
           ./build-local/3dp.exe version | tee version.json
           grep -q '"firmwareIncluded":true' version.json
           # nessuna DLL di MSYS2: deve partire su un Windows qualunque
-          if ldd build-local/3dp.exe | grep -i -E 'msys|mingw'; then exit 1; fi
+          if ldd build-local/3dp.exe | grep -i -E 'msys|mingw|ucrt64'; then exit 1; fi
           ./build-local/3dp.exe ports
       - name: Package
         working-directory: 3DP-Driver-Core
