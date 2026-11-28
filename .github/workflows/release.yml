@@ -39,6 +39,7 @@ jobs:
           repository: AEndrix03/3D-Printer-Firmware
           ref: ${{ steps.ref.outputs.ref }}
           fetch-depth: 0
+          path: 3D-Printer-Firmware   # arduino-cli vuole la cartella con il nome dello sketch
       - uses: arduino/setup-arduino-cli@v2
       - name: Install AVR core
         run: |
@@ -46,6 +47,7 @@ jobs:
           arduino-cli core install arduino:avr
       - name: Build within the flash and RAM budget
         id: build
+        working-directory: 3D-Printer-Firmware
         run: |
           bash tools/check_budget.sh
           mkdir -p out
@@ -56,7 +58,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: firmware
-          path: out/
+          path: 3D-Printer-Firmware/out/
 
   linux:
     needs: firmware
